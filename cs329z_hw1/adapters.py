@@ -28,7 +28,6 @@ of this call.
 from __future__ import annotations
 
 from json import JSONDecodeError
-from json import JSONDecodeError
 from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
@@ -40,6 +39,8 @@ from cs329z_hw1.types import (
     ParsedResponse,
     SearchResult,
     ToolCall,
+    ToolResult,
+    ToolResult,
     ToolSpec,
 )
 
@@ -589,6 +590,58 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import ValidationError
+
+    class ToolRegistry:
+        def __init__(self, tools: list[ToolSpec]):
+            self.tools = tools
+            self.tables = {
+                tool.name: tool
+                for tool in self.tools
+            }
+            self.tool_schemas = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }
+                for tool in self.tools
+            ]
+
+        def schemas(self) -> list[dict]:
+            return self.tool_schemas
+
+        def validate(self, name: str, args: dict) -> ToolResult | None:
+            if name not in self.tables:
+                return ToolResult("unknown_tool", f"Unknown tool name: f{name}")
+
+            tool = self.tables[name]
+            validator = Draft202012Validator(tool.parameters)
+
+            try:
+                validator.validate(args)
+                return None
+            except ValidationError as e:
+                return ToolResult("invalid_args", str(e))
+
+        def execute(self, name: str, args: dict) -> ToolResult:
+            validated_result = self.validate(name, args)
+
+            if validated_result is not None:
+                return validated_result
+
+            tool = self.tables[name]
+            status = "ok"
+            try:
+                content = str(tool.fn(**args))
+            except Exception as e:
+                status = "tool_error"
+                content = str(e)
+
+            return ToolResult(status, content)
+
+    return ToolRegistry(tools)
     raise NotImplementedError
 
 
