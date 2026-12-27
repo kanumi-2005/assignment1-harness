@@ -69,9 +69,7 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
 
     import textwrap
 
-    system_msg: Message = {
-        "role": "system",
-        "content": textwrap.dedent("""
+    system_prompt = textwrap.dedent("""
             You are an email priority classifier.
 
             Classify the given email into exactly one category:
@@ -93,7 +91,6 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
 
             Our labels follow this rubric:
         """ + priority_rubric)
-    }
 
     import json
 
@@ -121,7 +118,7 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
         return category, reason
 
     reply = lm([
-        system_msg,
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": str(email)},
     ])
 
@@ -146,6 +143,153 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       site that email is about; it contains no term listed for the gold
       ignore emails.
     """
+    if not emails:
+        return "We have no new email today."
+
+    from concurrent.futures import ThreadPoolExecutor
+ 
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        priorities = list(executor.map(
+            lambda email: run_priority(email, lm),
+            emails
+        ))
+
+    PRIORITY_ORDER = {
+        "urgent": 0,
+        "normal": 1,
+    }
+
+    filtered = [
+        (email, priority)
+        for email, priority in zip(emails, priorities)
+        if priority["category"] != "ignore"
+    ]
+
+    filtered = [
+        (email, {
+            **priority,
+            "category": "normal"
+        } if priority["category"] == "unknown" else priority)
+        for email, priority in filtered
+    ]
+
+    filtered.sort(
+        key=lambda x: PRIORITY_ORDER[x[1]["category"]]
+    )
+
+    seen_threads = set()
+    unique_emails = []
+
+    for email, priority in filtered:
+        thread_id = email["thread_id"]
+
+        if thread_id not in seen_threads:
+            seen_threads.add(thread_id)
+            unique_emails.append((email, priority))
+
+    email_context = [
+        {
+            "priority": priority["category"],
+            "subject": email["subject"],
+            "sender": email["from"],
+            "body": email["body"],
+        }
+        for email, priority in unique_emails
+    ]
+
+    import textwrap
+    import json
+
+    MAX_WORDS = 300
+    MAX_RETRIES = 3
+    TARGET_WORDS = 200
+
+    system_prompt = textwrap.dedent(f"""
+        You are an assistant that writes concise morning email digests
+        for busy employees.
+
+        Write a morning summary based only on the provided emails.
+
+        Rules:
+        - Target length: {TARGET_WORDS} words.
+        - The digest must contain at most 300 words.
+        - Mention EVERY urgent email explicitly.
+        - For each urgent email, include the exact company, project,
+          or website name mentioned in that email.
+        - Summarize normal emails concisely.
+        - Prioritize urgent items before normal items.
+        - Preserve important details, deadlines, requests, and action items.
+        - Do not invent information that is not present in the emails.
+        - Write in clear, professional language.
+        - Return only the digest text.
+        """)
+
+    user_prompt = textwrap.dedent("""
+        Write this morning's email digest based on the following emails.
+
+        Emails:
+        {email_context}
+
+        Keep the digest within 300 words.
+        """).format(
+        email_context=json.dumps(email_context, ensure_ascii=False, indent=2)
+    )
+
+    digest: str = lm([
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ])
+
+    for attempt in range(MAX_RETRIES):
+        word_count = len(digest.split())
+        if word_count <= MAX_WORDS:
+            break
+
+
+        retry_prompt = textwrap.dedent(f"""
+            Your previous digest is TOO LONG and INVALID.
+
+            Attempt: {attempt + 1}/{MAX_RETRIES}
+            Previous length: {word_count} words.
+            ABSOLUTE MAXIMUM: {MAX_WORDS} words.
+            REQUIRED TARGET: {TARGET_WORDS} words.
+
+            You must produce a MUCH SHORTER digest.
+
+            STRICT CONTENT PRIORITY:
+            1. URGENT:
+               - Every urgent email MUST be mentioned.
+               - Include the exact company, project, or website name.
+               - Use ONLY the name and one short phrase describing
+                 its essential status or required action.
+               - No background, explanations, or additional context.
+
+            2. NORMAL:
+               - Keep only essential information.
+               - Summarize multiple related emails together.
+               - Omit normal items if necessary to meet the word limit.
+
+            STRICT WRITING RULES:
+            - Maximum {MAX_WORDS} words.
+            - Aim for approximately {TARGET_WORDS} words.
+            - Use short phrases instead of long sentences.
+            - No introduction, conclusion, or unnecessary transitions.
+            - Do not repeat information.
+            - Do not add facts.
+
+            Previous digest:
+            {digest}
+
+            REWRITE FROM SCRATCH. Do not preserve the previous structure.
+            Return ONLY the digest.
+        """)
+
+        digest = lm([
+            {"role": "user", "content": retry_prompt}
+        ])
+
+
+    return digest
     raise NotImplementedError
 
 
