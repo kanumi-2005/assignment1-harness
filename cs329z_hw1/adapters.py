@@ -303,6 +303,40 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
+    import math
+    from collections import Counter, defaultdict
+    import cs329z_hw1.tokenizer as tokenizer
+
+    postings = defaultdict(dict)
+    doc_lens = []
+
+    for doc_id, doc in enumerate(docs):
+        tokens = tokenizer.tokenize(doc)
+        doc_lens.append(len(tokens))
+        term_freq = Counter(tokens)
+
+        for term, freq in term_freq.items():
+            postings[term][doc_id] = freq
+
+
+    n_docs = len(docs)
+
+    idf = {
+        term: math.log(
+            1 + (n_docs - len(doc_freq) + 0.5) / (len(doc_freq) + 0.5)
+        )
+        for term, doc_freq in postings.items()
+    }
+
+    return {
+        "postings": postings,
+        "idf": idf,
+        "n_docs": n_docs,
+        "doc_lens": doc_lens,
+        "avgdl": sum(doc_lens) / n_docs,
+        "k1": 1.5,
+        "b": 0.75,
+    }
     raise NotImplementedError
 
 
@@ -324,6 +358,33 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
+    import cs329z_hw1.tokenizer as tokenizer
+
+    b = index["b"]
+    k1 = index["k1"]
+    avgdl = index["avgdl"]
+    doc_lens = index["doc_lens"]
+    idf = index["idf"]
+    postings = index["postings"]
+
+    scores = {}
+    terms = set(tokenizer.tokenize(query))
+
+    for term in terms:
+        term_postings = postings.get(term)
+        if not term_postings:
+            continue
+
+        idf_t = idf[term]
+
+        for doc_id, f_td in term_postings.items():
+            score = idf_t * (f_td * (k1 + 1)) / (
+                f_td + k1 * (1 - b + b * doc_lens[doc_id] / avgdl)
+            )
+            scores[doc_id] = scores.get(doc_id, 0.0) + score
+
+    ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+    return ranked[:k]
     raise NotImplementedError
 
 
