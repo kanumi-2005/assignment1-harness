@@ -27,6 +27,8 @@ of this call.
 
 from __future__ import annotations
 
+from json import JSONDecodeError
+from json import JSONDecodeError
 from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
@@ -411,6 +413,150 @@ def run_email_qa(
       contain an accepted answer, and the ``support`` of every correct
       answer includes at least one gold email.
     """
+    import json
+    import textwrap
+
+    system_prompt = textwrap.dedent("""
+        You are a QA AI assistant responsible for answering users' questions
+        based on an email archive.
+
+        You have access to the email archive through a search tool.
+
+        HOW TO ACCESS THE EMAIL ARCHIVE:
+        You have a search tool to access to the email archive to get the answer
+        and information.
+
+        TOOL CALLING:
+        When you need to search the email archive, return a valid JSON object
+        with exactly two keys:
+
+        {
+        "tool": "search",
+        "query": "A relevant search query"
+        }
+
+        Tool calling's rules:
+        - The tool name must be exactly "search".
+        - The query should contain relevant keywords and context from the
+          user's question.
+        - You may search multiple times if the retrieved information is
+          insufficient.
+
+        FINAL ANSWER:
+        Once you have gathered sufficient information, return a valid JSON
+        object with exactly two keys:
+
+        {
+            "answer": "A short answer to the user's question",
+            "support": ["email_id_1", "email_id_2"]
+        }
+
+        Final answer's rules:
+        - Answer must be a string containing the answer, or None if no answer can be found.
+        - Support must be a list of email IDs returned by the search tool
+          during the current interaction.
+        - Include only email IDs that directly support the answer.
+        - Do not fabricate information or email IDs.
+        - If no relevant information is found, return {"answer": None, "support": []}.
+
+        OUTPUT REQUIREMENTS:
+        - Always return valid JSON.
+        - Do not include Markdown code fences or any text outside the JSON object.
+        - Do not include additional keys.
+
+        MULTI-HOP SEARCH STRATEGY:
+
+        - Start with a search query containing the most relevant names and
+          keywords from the question.
+        - Read the retrieved emails and identify useful entities, facts, and
+          relationships.
+        - If information is missing, use the entities and facts found in
+          previous emails to formulate a more specific follow-up query.
+        - Try alternative keywords or synonyms if the search does not return
+          useful results.
+        - Combine information from multiple emails before answering.
+        - Do not guess if the available evidence is insufficient.
+
+        Here are the user questions:
+    """)
+
+    user_prompt = f"Help me answer this question: {question}."
+
+    messages =[
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt}
+    ]
+
+    import json
+
+    BUDGET = 5
+    HOP_BUDGET = 3
+    tool_call_count = 0
+
+    for turn in range(BUDGET):
+        response = lm(messages)
+
+        messages.append({
+            "role": "assistant",
+            "content": response,
+        })
+
+        try:
+            data = json.loads(response)
+        except (json.JSONDecodeError, TypeError) as e:
+            feedback = f"Invalid JSON: {e}"
+            messages.append({"role": "user", "content": feedback})
+            continue
+
+        if not isinstance(data, dict):
+            feedback = "Response must be a JSON object."
+            messages.append({"role": "user", "content": feedback})
+            continue
+
+        if "tool" not in data:
+            if "answer" not in data or "support" not in data:
+                feedback = "Missing required keys: answer or support."
+                messages.append({"role": "user", "content": feedback})
+                continue
+            
+            if not isinstance(data["answer"], str) and data["answer"] is not None:
+                feedback = "answer must be a string or None."
+                messages.append({"role": "user", "content": feedback})
+                continue
+
+            if not isinstance(data["support"], list):
+                feedback = "support must be a list."
+                messages.append({"role": "user", "content": feedback})
+                continue
+
+            return data
+
+        if data["tool"] != "search":
+            feedback = f"Unknown tool: {data['tool']}."
+            messages.append({"role": "user", "content": feedback})
+            continue
+
+        if not isinstance(data.get("query"), str) or not data["query"].strip():
+            feedback = "Search query must be a non-empty string."
+            messages.append({"role": "user", "content": feedback})
+            continue
+
+        if tool_call_count >= HOP_BUDGET:
+            break
+
+        tool_call_count += 1
+        tool_result = search(data["query"], 5)
+
+        feedback = f"Here are the relevant emails: {tool_result}"
+        messages.append({
+            "role": "user",
+            "content": feedback,
+        })
+
+    return {
+        "answer": None,
+        "support": [],
+    } 
     raise NotImplementedError
 
 
