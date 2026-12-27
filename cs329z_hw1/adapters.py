@@ -34,6 +34,7 @@ from cs329z_hw1.types import (
     DocWindow,
     Email,
     LMCallable,
+    Message,
     ParsedResponse,
     SearchResult,
     ToolCall,
@@ -44,6 +45,8 @@ from cs329z_hw1.types import (
 # Part 1: LLM pipelines
 # ======================================================================
 
+from pathlib import Path
+PRIORITY_RUBRIC_PATH = Path(__file__).resolve().parent.parent / "data" / "priority_rubric.md"
 
 def run_priority(email: Email, lm: LMCallable) -> dict:
     """Problem (priority).
@@ -61,6 +64,70 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
     * The function does not raise and does not modify ``email``.
     * Live: at least 85% agreement with tests/fixtures/priority_gold.json.
     """
+
+    priority_rubric = PRIORITY_RUBRIC_PATH.read_text(encoding="utf-8")
+
+    import textwrap
+
+    system_msg: Message = {
+        "role": "system",
+        "content": textwrap.dedent("""
+            You are an email priority classifier.
+
+            Classify the given email into exactly one category:
+            - urgent: Requires immediate attention.
+            - normal: Relevant but does not require immediate attention.
+            - ignore: Unimportant, irrelevant, or unsolicited.
+
+            Return your answer as a valid JSON object with exactly two keys:
+
+            {
+                "category": "urgent|normal|ignore",
+                "reason": "one-sentence explanation"
+            }
+
+            Rules:
+            - The category must be exactly one of: urgent, normal, ignore.
+            - The reason must be a non-empty string containing one sentence.
+            - Do not include Markdown code fences or any text outside the JSON object.
+
+            Our labels follow this rubric:
+        """ + priority_rubric)
+    }
+
+    import json
+
+    def parse_response(response: str):
+        category = "unknown"
+        reason = ""
+
+        try:
+            data = json.loads(response)
+
+            if isinstance(data, dict):
+                candidate = str(data.get("category", "")).strip().lower()
+
+                if candidate in {"urgent", "normal", "ignore"}:
+                    category = candidate
+
+                reason = str(data.get("reason", "")).strip()
+
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        if not reason:
+            reason = "No reason provided by the model."
+
+        return category, reason
+
+    reply = lm([
+        system_msg,
+        {"role": "user", "content": str(email)},
+    ])
+
+    label, reason = parse_response(reply)
+
+    return { "category": label, "reason": reason }
     raise NotImplementedError
 
 
