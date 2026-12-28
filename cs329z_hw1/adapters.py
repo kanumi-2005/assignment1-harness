@@ -32,6 +32,7 @@ from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
     AgentConfig,
+    AgentResult,
     DocWindow,
     Email,
     LMCallable,
@@ -39,7 +40,6 @@ from cs329z_hw1.types import (
     ParsedResponse,
     SearchResult,
     ToolCall,
-    ToolResult,
     ToolResult,
     ToolSpec,
 )
@@ -772,10 +772,17 @@ def run_parse_response(text: str) -> ParsedResponse:
     try:
         parsed = json.loads(text)
     except (json.JSONDecodeError, TypeError) as e:
+        if isinstance(text, str) and text.lstrip().startswith("{"):
+            return ParsedResponse(
+                text="",
+                tool_call=None,
+                error=str(e)
+            )
+
         return ParsedResponse(
-            text=text.strip(),
+            text=text.strip() if isinstance(text, str) else "",
             tool_call=None,
-            error=str(e)
+            error=None
         )
 
     RESPONSE_SCHEMA = {
@@ -975,6 +982,165 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
+    from cs329z_hw1.tokens import count_message_tokens, count_tokens
+    from cs329z_hw1.llm import OutputTruncated
+    from copy import deepcopy
+
+    class ReAct:
+        def __init__(self):
+            self.transcript: list[dict] = []
+
+            self.tool_registry = run_tool_registry(tools)
+            tool_prompt = run_render_tools(self.tool_registry.schemas())
+
+            self.messages = [
+                {"role": "system", "content": tool_prompt}
+            ]
+
+        def send(self, user_message: str) -> AgentResult:
+            total_tokens_used = 0
+            consecutive_malformed_count = 0
+            MAX_CONSECUTIVE_MALFORMED = 3
+
+            self.messages.append(
+                {"role": "user", "content": user_message}
+            )
+
+            self.transcript.append({
+                "type": "user",
+                "content": user_message
+            })
+
+
+            for _ in range(config.max_turns):
+                if total_tokens_used >= config.token_budget:
+                    return AgentResult(
+                        text="Token budget exceeded before a final answer could be generated.",
+                        status="token_budget",
+                        transcript=deepcopy(self.transcript)
+                    )
+
+                if consecutive_malformed_count >= MAX_CONSECUTIVE_MALFORMED:
+                    return AgentResult(
+                        text="Unable to generate a valid response after three consecutive malformed replies.",
+                        status="malformed",
+                        transcript=deepcopy(self.transcript)
+                    )
+
+                total_tokens_used += count_message_tokens(self.messages)
+
+                try:
+                    raw_response = lm(self.messages)
+                except OutputTruncated as e:
+                    consecutive_malformed_count += 1
+                    feedback = f"Your output is truncated: {e}"
+                    self.messages.append({
+                        "role": "user",
+                        "content": feedback,
+                    })
+                    self.transcript.append({
+                        "type": "user",
+                        "content": feedback
+                    })
+
+                    self.transcript.append({
+                        "type": "error",
+                        "content": str(e)
+                    })
+                    continue
+
+                total_tokens_used += count_tokens(raw_response)
+
+                self.messages.append({
+                    "role": "assistant",
+                    "content": raw_response
+                })
+
+                self.transcript.append({
+                    "type": "assistant",
+                    "content": raw_response
+                })
+
+                parsed_response = run_parse_response(raw_response)
+
+                if parsed_response.error is not None:
+                    consecutive_malformed_count += 1
+
+                    self.transcript.append({
+                        "type": "error",
+                        "content": parsed_response.error
+                    })
+
+                    feedback = f"Your previous response was malformed: {parsed_response.error}"
+                    self.messages.append({
+                        "role": "user",
+                        "content": feedback
+                    })
+
+                    self.transcript.append({
+                        "type": "user",
+                        "content": feedback
+                    })
+                    continue
+
+                call = parsed_response.tool_call
+
+                if call is None:
+                    return AgentResult(
+                        text=parsed_response.text,
+                        status="done",
+                        transcript=deepcopy(self.transcript)
+                    )
+
+                name = call.name
+                args = call.args
+
+                self.transcript.append({
+                    "type": "tool_call",
+                    "name": call.name,
+                    "args": call.args
+                })
+
+                tool_result = self.tool_registry.execute(name, args)
+
+                self.transcript.append({
+                    "type": "tool_result",
+                    "name": call.name,
+                    "status": tool_result.status,
+                    "content": tool_result.content
+                })
+
+                if tool_result.status == "unknown_tool" \
+                    or tool_result.status == "invalid_args":
+
+                    consecutive_malformed_count += 1
+                    feedback = (
+                        "Your previous response was malformed: "
+                        f"{tool_result.status}: {tool_result.content}"
+                    )
+                    self.messages.append({
+                        "role": "user",
+                        "content": feedback
+                    })
+                    continue
+
+                consecutive_malformed_count = 0
+
+                self.messages.append({
+                    "role": "user",
+                    "content": f"{tool_result.status}: {tool_result.content}"
+                })
+
+            return AgentResult(
+                text="Maximum number of turns reached before generating a final answer.",
+                status="max_turns",
+                transcript=deepcopy(self.transcript)
+            )
+
+        def set_mode(self, mode: str) -> None:
+            return None
+
+    return ReAct()
     raise NotImplementedError
 
 
