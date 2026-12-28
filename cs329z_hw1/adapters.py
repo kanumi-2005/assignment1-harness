@@ -699,6 +699,17 @@ def run_render_tools(schemas: list[dict]) -> str:
         - Use tools when they are necessary to fulfill the request.
         - Make at most one tool call per response.
 
+        ## EFFICIENT TOOL USAGE
+
+        - Plan the command before executing it.
+        - Prefer one command that directly computes the requested result
+          over multiple exploratory commands.
+        - Inspect the output of each command before deciding the next action.
+        - Do not repeat a command if its output is already available.
+        - Do not repeatedly inspect the same files or directories.
+        - Stop calling tools once sufficient evidence is available.
+        - Always provide a final answer after obtaining the result.
+
         ### GENERAL RULES
 
         - After receiving a tool result, use it to answer the user's request.
@@ -869,6 +880,10 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
     raise NotImplementedError
 
 
+_emails = None
+_email_index = None
+_docs_index = None
+
 def run_agent_session(
     lm: LMCallable,
     tools: Optional[list[ToolSpec]],
@@ -1038,7 +1053,35 @@ def run_agent_session(
         return run_read_doc(_docs_index, doc_id, start_line)
 
     def run_terminal(cmd: str) -> str:
-        return ""
+        from cs329z_hw1.sandbox import run_terminal
+
+        result = run_terminal(
+            cmd=cmd,
+            workspace=config.workspace,
+            timeout=config.terminal_timeout
+        )
+
+        if result.timed_out:
+            raise TimeoutError(
+                f"Command timed out.\nstdout: {result.stdout}\nstderr: {result.stderr}"
+            )
+
+        if result.rejected:
+            raise PermissionError(
+                f"Command rejected: {result.reason}"
+            )
+
+        if result.exit_code != 0:
+            raise RuntimeError(
+                f"Command failed with exit code {result.exit_code}.\n"
+                f"stdout: {result.stdout}\nstderr: {result.stderr}"
+            )
+
+        return (
+            f"Exit code: {result.exit_code}\n"
+            f"stdout:\n{result.stdout}\n"
+            f"stderr:\n{result.stderr}"
+        )
 
     def remember(fact: str) -> str:
         return ""
@@ -1052,52 +1095,104 @@ def run_agent_session(
     CARDINAL_SPECS = [
         {
             "name": "search_emails",
-            "description": "Search emails using a query and return matching email references.",
+            "description": (
+                "Search emails using BM25 and return only the top-k relevant emails. "
+                "This is not an exhaustive search of the email archive. "
+                "Do not use it for exact counts, frequencies, or archive-wide statistics. "
+                "Use run_terminal for those tasks."
+            ),
             "fn": search_emails
         },
         {
             "name": "read_email",
-            "description": "Read the full content of an email by its ID.",
+            "description": (
+                "Retrieve the full content of a specific email using its email ID. "
+                "Use when you need to inspect the subject, sender, recipients, date, "
+                "or body of an email found through search."
+            ),
             "fn": read_email
         },
         {
             "name": "email_qa",
-            "description": "Answer questions about emails by searching and retrieving relevant email information.",
+            "description": (
+                "Answer a natural-language question about the email archive. "
+                "Use for questions requiring semantic understanding, summarization, "
+                "or reasoning over relevant emails. "
+                "This tool relies on email retrieval and may not provide exhaustive "
+                "results for exact counts or archive-wide statistics."
+            ),
             "fn": email_qa
         },
         {
             "name": "daily_digest",
-            "description": "Generate a prioritized daily summary of relevant emails.",
+            "description": (
+                "Generate a prioritized digest of emails for a specified date. "
+                "Use when the user requests a daily email summary. "
+                "The result highlights important emails and their key information."
+            ),
             "fn": daily_digest
         },
         {
             "name": "search_docs",
-            "description": "Search documents using a query and return ranked results with relevant snippets.",
+            "description": (
+                "Search the document collection for content relevant to a query. "
+                "Returns up to k ranked document references with short snippets. "
+                "Use to locate relevant documents, not to retrieve their complete contents."
+            ),
             "fn": search_docs
         },
         {
             "name": "read_doc",
-            "description": "Read a document by its ID, optionally starting from a specified line.",
+            "description": (
+                "Read a document by its document ID, starting at an optional line number. "
+                "Returns a limited window of document content. "
+                "Use to inspect full details or continue reading a document in subsequent windows."
+            ),
             "fn": read_doc
         },
         {
             "name": "run_terminal",
-            "description": "Execute a shell command in the terminal and return its output.",
+            "description": (
+                "Run one shell command in the sandbox workspace containing "
+                "emails.jsonl (JSONL email archive) and docs/. "
+                "Use Python to compute exact statistics over the complete dataset, "
+                "such as counts, grouping, filtering, and sorting. "
+                "Read emails with json.loads(line). "
+                "Use python3 -c '...' only; do not use here-documents or command "
+                "substitution. Only allowlisted programs are available. "
+                "Prefer one command that computes the final answer directly. "
+                "Check exit_code, stderr, timed_out, and rejected."
+                "Redirect large outputs to a file instead of printing them "
+                "directly. Count lines and retrieve specific lines from the file "
+                "when needed. Preserve empty lines and original ordering."
+            ),
             "fn": run_terminal
         },
         {
             "name": "remember",
-            "description": "Store information in persistent memory for future reference.",
+            "description": (
+                "Store a useful fact or piece of information in persistent memory "
+                "so it can be recalled in future interactions. "
+                "Use when information should be retained beyond the current conversation."
+            ),
             "fn": remember
         },
         {
             "name": "recall",
-            "description": "Retrieve previously stored information from persistent memory.",
+            "description": (
+                "Retrieve information previously stored in persistent memory. "
+                "Use when answering questions that depend on remembered facts "
+                "or information from earlier interactions."
+            ),
             "fn": recall
         },
         {
             "name": "ask_user",
-            "description": "Ask the user a question when additional information or clarification is needed.",
+            "description": (
+                "Ask the user for missing information or clarification when a task "
+                "cannot be completed reliably without it. "
+                "Do not use when the answer can be determined from available tools or context."
+            ),
             "fn": ask_user
         },
     ]
@@ -1131,8 +1226,9 @@ def run_agent_session(
                 {"role": "system", "content": tool_prompt}
             ]
 
+            self.total_tokens_used = 0
+
         def send(self, user_message: str) -> AgentResult:
-            total_tokens_used = 0
             consecutive_malformed_count = 0
             MAX_CONSECUTIVE_MALFORMED = 3
 
@@ -1147,7 +1243,7 @@ def run_agent_session(
 
 
             for _ in range(config.max_turns):
-                if total_tokens_used >= config.token_budget:
+                if self.total_tokens_used >= config.token_budget:
                     return AgentResult(
                         text="Token budget exceeded before a final answer could be generated.",
                         status="token_budget",
@@ -1161,7 +1257,7 @@ def run_agent_session(
                         transcript=deepcopy(self.transcript)
                     )
 
-                total_tokens_used += count_message_tokens(self.messages)
+                self.total_tokens_used += count_message_tokens(self.messages)
 
                 try:
                     raw_response = lm(self.messages)
@@ -1183,7 +1279,7 @@ def run_agent_session(
                     })
                     continue
 
-                total_tokens_used += count_tokens(raw_response)
+                self.total_tokens_used += count_tokens(raw_response)
 
                 self.messages.append({
                     "role": "assistant",
@@ -1237,6 +1333,24 @@ def run_agent_session(
 
                 tool_result = self.tool_registry.execute(name, args)
 
+
+                remaining = config.context_budget - self.total_tokens_used
+                budget = max(0, remaining - 2000)
+
+                if count_tokens(tool_result.content) > budget:
+                    content = tool_result.content
+                    marker = "\n[Output truncated]"
+                    left, right = 0, len(content)
+
+                    while left < right:
+                        mid = (left + right + 1) // 2
+                        if count_tokens(content[:mid] + marker) <= budget:
+                            left = mid
+                        else:
+                            right = mid - 1
+
+                    tool_result.content = content[:left] + marker
+
                 self.transcript.append({
                     "type": "tool_result",
                     "name": call.name,
@@ -1259,6 +1373,7 @@ def run_agent_session(
                     continue
 
                 consecutive_malformed_count = 0
+
 
                 self.messages.append({
                     "role": "user",
