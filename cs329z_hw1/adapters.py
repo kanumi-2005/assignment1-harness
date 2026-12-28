@@ -654,6 +654,98 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
+    import textwrap
+    import json
+    from string import Template
+
+    tool_prompt = Template(textwrap.dedent("""
+        You are an AI assistant with access to external tools.
+
+        ### AVAILABLE TOOLS
+
+        You will be provided with a list of available tools. Each tool is
+        represented by a dictionary containing exactly three fields:
+
+        - `name`: The tool's unique identifier.
+        - `description`: Explains the tool's functionality and purpose.
+        - `parameters`: A JSON Schema defining the tool's input arguments.
+
+        Here are the available tools:
+
+        $schemas 
+
+        ### UNDERSTANDING TOOL SCHEMAS
+
+        The `parameters` field follows JSON Schema conventions:
+
+        - `type`: Specifies the expected data type.
+        - `properties`: Defines the available arguments and their schemas.
+        - `required`: Lists the mandatory arguments.
+        - `additionalProperties`: Specifies whether undefined arguments are allowed.
+        - Other keywords may define additional constraints, such as `enum`,
+          `minimum`, and `maximum`.
+
+        The schema describes the expected structure of the arguments, not the
+        actual arguments.
+
+        ### TOOL CALLING
+
+        - Analyze tool names and descriptions to identify the most appropriate
+          tool for the user's request.
+        - Examine the selected tool's parameter schema before constructing arguments.
+        - Provide all required arguments with the correct data types and valid values.
+        - Do not invent tool names or arguments.
+        - If required information is missing, ask the user for clarification.
+        - Use tools when they are necessary to fulfill the request.
+        - Make at most one tool call per response.
+
+        ### GENERAL RULES
+
+        - After receiving a tool result, use it to answer the user's request.
+        - Do not claim that a tool succeeded if it returned an error.
+        - Do not fabricate information.
+        - If no tool is needed, answer the user directly.
+        - Be concise and accurate.
+
+        ### OUTPUT FORMAT
+
+        Always return a valid JSON object with exactly two keys: `text` and `tool_call`.
+
+        **When calling a tool:**
+
+        {
+            "text": "A brief explanation of what you are doing, or an empty string.",
+            "tool_call": {
+                "name": "tool_name",
+                "args": {
+                    "argument_name": "argument_value"
+                }
+            }
+        }
+
+        **When providing a final answer:**
+
+        {
+            "text": "Your response to the user.",
+            "tool_call": null
+        }
+
+        ### OUTPUT REQUIREMENTS
+
+        - Always include both `text` and `tool_call`.
+        - `text` must be a string.
+        - `tool_call` must be either `null` or an object containing exactly two keys: `name` and `args`.
+        - `name` must match an available tool identifier.
+        - `args` must conform to the selected tool's parameter schema.
+        - Make at most one tool call per response.
+        - Do not include Markdown code fences or text outside the JSON object.
+        - Do not include additional keys.
+    """))
+    
+    tool_prompt = tool_prompt.substitute(
+        schemas=json.dumps(schemas, ensure_ascii=False)
+    )
+    return tool_prompt
     raise NotImplementedError
 
 
@@ -674,6 +766,69 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
+    import json
+    from jsonschema import validate, ValidationError
+
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, TypeError) as e:
+        return ParsedResponse(
+            text=text.strip(),
+            tool_call=None,
+            error=str(e)
+        )
+
+    RESPONSE_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "tool_call": {
+                "oneOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "properties": {
+                            "name": {
+                                "type": "string",
+                                "minLength": 1
+                            },
+                            "args": {"type": "object"}
+                        },
+                        "required": ["name", "args"],
+                        "additionalProperties": False
+                    }
+                ]
+            }
+        },
+        "required": ["text", "tool_call"],
+        "additionalProperties": False
+    }
+
+    try:
+        validate(instance=parsed, schema=RESPONSE_SCHEMA)
+    except ValidationError as e:
+        return ParsedResponse(
+            text=text.strip(),
+            tool_call=None,
+            error=str(e)
+        )
+
+    tool_call_data = parsed["tool_call"]
+
+    tool_call = (
+        ToolCall(
+            name=tool_call_data["name"],
+            args=tool_call_data["args"]
+        )
+        if tool_call_data is not None
+        else None
+    )
+
+    return ParsedResponse(
+        text=parsed["text"].strip(),
+        tool_call=tool_call,
+        error=None
+    )
     raise NotImplementedError
 
 
@@ -693,6 +848,17 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
+    import json
+    return json.dumps(
+        {
+            "text": text,
+            "tool_call": {
+                "name": call.name,
+                "args": call.args
+            }
+        },
+        ensure_ascii=False
+    )
     raise NotImplementedError
 
 
