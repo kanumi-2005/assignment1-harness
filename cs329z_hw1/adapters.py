@@ -1052,52 +1052,52 @@ def run_agent_session(
     CARDINAL_SPECS = [
         {
             "name": "search_emails",
-            "description": "",
+            "description": "Search emails using a query and return matching email references.",
             "fn": search_emails
         },
         {
             "name": "read_email",
-            "description": "",
+            "description": "Read the full content of an email by its ID.",
             "fn": read_email
         },
         {
             "name": "email_qa",
-            "description": "",
+            "description": "Answer questions about emails by searching and retrieving relevant email information.",
             "fn": email_qa
         },
         {
             "name": "daily_digest",
-            "description": "",
+            "description": "Generate a prioritized daily summary of relevant emails.",
             "fn": daily_digest
         },
         {
             "name": "search_docs",
-            "description": "",
+            "description": "Search documents using a query and return ranked results with relevant snippets.",
             "fn": search_docs
         },
         {
             "name": "read_doc",
-            "description": "",
+            "description": "Read a document by its ID, optionally starting from a specified line.",
             "fn": read_doc
         },
         {
             "name": "run_terminal",
-            "description": "",
+            "description": "Execute a shell command in the terminal and return its output.",
             "fn": run_terminal
         },
         {
             "name": "remember",
-            "description": "",
+            "description": "Store information in persistent memory for future reference.",
             "fn": remember
         },
         {
             "name": "recall",
-            "description": "",
+            "description": "Retrieve previously stored information from persistent memory.",
             "fn": recall
         },
         {
             "name": "ask_user",
-            "description": "",
+            "description": "Ask the user a question when additional information or clarification is needed.",
             "fn": ask_user
         },
     ]
