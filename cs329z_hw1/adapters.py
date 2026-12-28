@@ -982,6 +982,140 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
+    def search_emails(query: str, k: int = 5) -> list[Email]:
+        from cs329z_hw1.data import load_emails, email_text
+        global _emails
+        global _email_index
+
+        if _email_index is None:
+            _emails = load_emails()
+            _email_index = run_bm25_build(
+                [
+                    email_text(email)
+                    for email in _emails
+                ]
+            )
+
+        relevant_emails = [
+            _emails[idx]
+            for idx, score in run_bm25_search(_email_index, query, k)
+        ]
+        return relevant_emails
+
+    def read_email(email_id: str) -> Email | None:
+        global _emails
+        for email in _emails:
+            if email["id"] == email_id:
+                return email
+
+        return None
+
+    def email_qa(question: str) -> dict:
+        scores5 = search_emails(question)
+
+        return run_email_qa(question, search_emails, config.aux_lm)
+
+    def daily_digest(date: str) -> str:
+        from cs329z_hw1.data import emails_on
+        global _emails
+        emails = emails_on(date)
+        return run_daily_digest(emails, config.aux_lm)
+
+    def search_docs(query: str, k: int = 5) -> list[SearchResult]:
+        from cs329z_hw1.data import load_docs
+        global _docs_index
+
+        if _docs_index is None:
+            _docs_index = run_build_doc_index(load_docs())
+
+        relevant_docs = run_search_docs(_docs_index, query, k)
+
+        return relevant_docs
+
+    def read_doc(doc_id: str, start_line: int = 1) -> DocWindow:
+        global _docs_index
+
+        return run_read_doc(_docs_index, doc_id, start_line)
+
+    def run_terminal(cmd: str) -> str:
+        return ""
+
+    def remember(fact: str) -> str:
+        return ""
+
+    def recall(query: str) -> str:
+        return ""
+
+    def ask_user(question: str) -> str:
+        return ""
+
+    CARDINAL_SPECS = [
+        {
+            "name": "search_emails",
+            "description": "",
+            "fn": search_emails
+        },
+        {
+            "name": "read_email",
+            "description": "",
+            "fn": read_email
+        },
+        {
+            "name": "email_qa",
+            "description": "",
+            "fn": email_qa
+        },
+        {
+            "name": "daily_digest",
+            "description": "",
+            "fn": daily_digest
+        },
+        {
+            "name": "search_docs",
+            "description": "",
+            "fn": search_docs
+        },
+        {
+            "name": "read_doc",
+            "description": "",
+            "fn": read_doc
+        },
+        {
+            "name": "run_terminal",
+            "description": "",
+            "fn": run_terminal
+        },
+        {
+            "name": "remember",
+            "description": "",
+            "fn": remember
+        },
+        {
+            "name": "recall",
+            "description": "",
+            "fn": recall
+        },
+        {
+            "name": "ask_user",
+            "description": "",
+            "fn": ask_user
+        },
+    ]
+
+    from cs329z_hw1.cardinal import cardinal_spec
+    if tools is None:
+        tools = [
+            cardinal_spec(**spec)
+            for spec in CARDINAL_SPECS
+        ]
+    else:
+        if config.user is not None:
+            tools.append(cardinal_spec(**CARDINAL_SPECS[-1]))
+
+        if config.memory_dir is not None:
+            tools.append(cardinal_spec(**CARDINAL_SPECS[-3]))
+            tools.append(cardinal_spec(**CARDINAL_SPECS[-2]))
+
     from cs329z_hw1.tokens import count_message_tokens, count_tokens
     from cs329z_hw1.llm import OutputTruncated
     from copy import deepcopy
@@ -1154,6 +1288,13 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
+    return {
+        "bm25": run_bm25_build([doc["text"] for doc in docs]),
+        "docs": docs,
+        "doc_id_to_idx": {
+            doc["doc_id"]: i for i, doc in enumerate(docs)
+        }
+    }
     raise NotImplementedError
 
 
@@ -1171,6 +1312,55 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
+    def make_snippet(text: str, query: str, max_tokens: int = 150) -> str:
+        import re
+        from cs329z_hw1.tokenizer import tokenize
+        from cs329z_hw1.tokens import count_tokens
+
+        matches = list(re.finditer(r"[a-z0-9]+", text.lower()))
+        query_tokens = set(tokenize(query))
+
+        if not matches:
+            return ""
+
+        step = max_tokens - 30
+        best_score, best_snippet = -1, ""
+
+        for start in range(0, len(matches), step):
+            end = min(start + max_tokens, len(matches))
+
+            while end > start:
+                snippet = text[matches[start].start():matches[end - 1].end()]
+                if count_tokens(snippet) <= max_tokens:
+                    break
+                end -= 1
+
+            if end <= start:
+                continue
+
+            score = len(set(tokenize(snippet)) & query_tokens)
+            if score > best_score:
+                best_score, best_snippet = score, snippet
+
+            if end == len(matches):
+                break
+
+        return best_snippet
+
+    relevant_docs = run_bm25_search(index["bm25"], query, k)
+
+    results = []
+
+    for item in relevant_docs:
+        doc = index["docs"][item[0]]
+
+        results.append({
+            "doc_id": doc["doc_id"],
+            "title": doc["title"],
+            "snippet": make_snippet(doc["text"], query, max_tokens=150),
+        })
+
+    return results
     raise NotImplementedError
 
 
@@ -1190,4 +1380,38 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
+    from cs329z_hw1.tokens import count_tokens
+
+    idx = index["doc_id_to_idx"].get(doc_id)
+
+    if idx is None:
+        raise LookupError(f"Unknown document: {doc_id}")
+
+    doc = index["docs"][idx]
+    lines = doc["text"].splitlines()
+    total_lines = len(lines)
+
+    if not 1 <= start_line <= total_lines:
+        raise ValueError(f"Invalid start_line: {start_line}")
+
+    start_idx = start_line - 1
+    window_lines = []
+
+    for line in lines[start_idx:]:
+        candidate = "\n".join(window_lines + [line])
+
+        if count_tokens(candidate) > 1500:
+            break
+
+        window_lines.append(line)
+
+    end_line = start_line + len(window_lines) - 1
+
+    return {
+        "doc_id": doc_id,
+        "start_line": start_line,
+        "end_line": end_line,
+        "total_lines": total_lines,
+        "text": "\n".join(window_lines),
+    }
     raise NotImplementedError
