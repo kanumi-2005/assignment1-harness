@@ -1257,13 +1257,63 @@ def run_agent_session(
                         transcript=deepcopy(self.transcript)
                     )
 
+                if count_message_tokens(self.messages) > config.context_budget:
+                    filtered = []
+
+                    for message in self.messages[1:-2]:
+                        content = message.get("content", "")
+
+                        if "[MALFORMED]" in content:
+                            if filtered and filtered[-1]["role"] == "assistant":
+                                filtered.pop()
+                            continue
+
+                        if message["role"] == "user" and "[TOOL_RESULT]" in content:
+                            continue
+
+                        filtered.append(message.copy())
+
+                    if count_message_tokens(
+                        self.messages[:1] + filtered + self.messages[-2:]
+                    ) >= config.context_budget:
+
+                        assistant_messages = [
+                            message for message in filtered
+                            if message["role"] == "assistant"
+                        ]
+
+                        if assistant_messages:
+                            summary = config.aux_lm([
+                                {
+                                    "role": "system",
+                                    "content": (
+                                        "Summarize these assistant messages concisely. "
+                                        "Preserve important facts, decisions, and task progress."
+                                    )
+                                },
+                                *assistant_messages
+                            ])
+
+                            filtered = [
+                                message for message in filtered
+                                if message["role"] != "assistant"
+                            ]
+
+                            filtered.insert(0, {
+                                "role": "assistant",
+                                "content": f"[CONVERSATION_SUMMARY]\n{summary}"
+                            })
+
+                    self.messages = self.messages[:1] + filtered + self.messages[-2:]
+
+
                 self.total_tokens_used += count_message_tokens(self.messages)
 
                 try:
                     raw_response = lm(self.messages)
                 except OutputTruncated as e:
                     consecutive_malformed_count += 1
-                    feedback = f"Your output is truncated: {e}"
+                    feedback = f"[MALFORMED] Your output is truncated: {e}"
                     self.messages.append({
                         "role": "user",
                         "content": feedback,
@@ -1301,7 +1351,7 @@ def run_agent_session(
                         "content": parsed_response.error
                     })
 
-                    feedback = f"Your previous response was malformed: {parsed_response.error}"
+                    feedback = f"[MALFORMED] Your previous response was malformed: {parsed_response.error}"
                     self.messages.append({
                         "role": "user",
                         "content": feedback
@@ -1333,23 +1383,26 @@ def run_agent_session(
 
                 tool_result = self.tool_registry.execute(name, args)
 
+                budget = (
+                    config.context_budget
+                    - count_message_tokens(self.messages)
+                    - 20
+                )
+                marker = "\n[Output truncated]"
 
-                remaining = config.context_budget - self.total_tokens_used
-                budget = max(0, remaining - 2000)
+                content = tool_result.content
 
-                if count_tokens(tool_result.content) > budget:
-                    content = tool_result.content
-                    marker = "\n[Output truncated]"
-                    left, right = 0, len(content)
+                left, right = 0, len(content)
 
-                    while left < right:
-                        mid = (left + right + 1) // 2
-                        if count_tokens(content[:mid] + marker) <= budget:
-                            left = mid
-                        else:
-                            right = mid - 1
+                while left < right:
+                    mid = (left + right + 1) // 2
 
-                    tool_result.content = content[:left] + marker
+                    if count_tokens(content[:mid] + marker) <= budget:
+                        left = mid
+                    else:
+                        right = mid - 1
+
+                tool_result.content = content[:left] + marker
 
                 self.transcript.append({
                     "type": "tool_result",
@@ -1363,7 +1416,7 @@ def run_agent_session(
 
                     consecutive_malformed_count += 1
                     feedback = (
-                        "Your previous response was malformed: "
+                        "[MALFORMED] Your previous response was malformed: "
                         f"{tool_result.status}: {tool_result.content}"
                     )
                     self.messages.append({
@@ -1374,10 +1427,9 @@ def run_agent_session(
 
                 consecutive_malformed_count = 0
 
-
                 self.messages.append({
                     "role": "user",
-                    "content": f"{tool_result.status}: {tool_result.content}"
+                    "content": f"[TOOL_RESULT] {tool_result.status}: {tool_result.content}"
                 })
 
             return AgentResult(
