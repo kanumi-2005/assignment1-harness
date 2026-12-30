@@ -28,6 +28,7 @@ of this call.
 from __future__ import annotations
 
 from json import JSONDecodeError
+from operator import concat
 from typing import Any, Callable, Optional
 
 from cs329z_hw1.types import (
@@ -1084,10 +1085,56 @@ def run_agent_session(
         )
 
     def remember(fact: str) -> str:
-        return ""
+        import json
+        fact = fact.strip()
+        if not fact:
+            raise ValueError("Cannot store an empty memory.")
 
-    def recall(query: str) -> str:
-        return ""
+        memory_path = Path(config.memory_dir) / "memory.json"
+
+        if memory_path.exists():
+            with memory_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = {"facts": []}
+
+        if fact not in data["facts"]:
+            data["facts"].append(fact)
+
+        with memory_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+        return "Memory stored successfully."
+
+    def recall(query: str) -> list[str]:
+        import re
+        import json
+
+        query_words = set(re.findall(r"\w+", query.lower()))
+
+        if not query_words:
+            raise ValueError("Recall query cannot be empty.")
+
+        memory_path = Path(config.memory_dir) / "memory.json"
+
+        if memory_path.exists():
+            with memory_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        else:
+            data = {"facts": []}
+
+        results = []
+
+        for fact in data["facts"]:
+            fact_words = set(re.findall(r"\w+", fact.lower()))
+            overlap = len(query_words & fact_words)
+
+            if overlap > 0:
+                results.append((overlap, fact))
+
+        results.sort(key=lambda x: x[0], reverse=True)
+
+        return [fact for _, fact in results[:5]]
 
     def ask_user(question: str) -> str:
         return ""
@@ -1201,15 +1248,15 @@ def run_agent_session(
     if tools is None:
         tools = [
             cardinal_spec(**spec)
-            for spec in CARDINAL_SPECS
+            for spec in CARDINAL_SPECS[:-3]
         ]
-    else:
-        if config.user is not None:
-            tools.append(cardinal_spec(**CARDINAL_SPECS[-1]))
 
-        if config.memory_dir is not None:
-            tools.append(cardinal_spec(**CARDINAL_SPECS[-3]))
-            tools.append(cardinal_spec(**CARDINAL_SPECS[-2]))
+    if config.user is not None:
+        tools.append(cardinal_spec(**CARDINAL_SPECS[-1]))
+
+    if config.memory_dir is not None:
+        tools.append(cardinal_spec(**CARDINAL_SPECS[-3]))
+        tools.append(cardinal_spec(**CARDINAL_SPECS[-2]))
 
     from cs329z_hw1.tokens import count_message_tokens, count_tokens
     from cs329z_hw1.llm import OutputTruncated
@@ -1222,8 +1269,33 @@ def run_agent_session(
             self.tool_registry = run_tool_registry(tools)
             tool_prompt = run_render_tools(self.tool_registry.schemas())
 
+            system_prompt = tool_prompt
+
+            if config.memory_dir is not None:
+                import textwrap
+                import json
+                system_prompt += textwrap.dedent("""
+                    ## Persistent Memory
+
+                    - Use `remember` when the user explicitly asks you to remember something.
+                    - Prioritize `recall` whenever previous conversations or stored facts may be relevant.
+                    - Prioritize persistent memory over external sources when
+                      answering questions about past context.
+                    """)
+
+                memory_path = config.memory_dir / "memory.json"
+
+                if memory_path.exists():
+                    with memory_path.open("r", encoding="utf-8") as f:
+                        facts = json.load(f)["facts"]
+
+                    if facts:
+                        system_prompt += "\n\n## Stored Memory\n\n" + "\n".join(
+                            f"- {fact}" for fact in facts
+                        )
+
             self.messages = [
-                {"role": "system", "content": tool_prompt}
+                {"role": "system", "content": system_prompt}
             ]
 
             self.total_tokens_used = 0
