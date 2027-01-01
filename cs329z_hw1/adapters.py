@@ -1086,6 +1086,8 @@ def run_agent_session(
 
     def remember(fact: str) -> str:
         import json
+        from datetime import datetime
+
         fact = fact.strip()
         if not fact:
             raise ValueError("Cannot store an empty memory.")
@@ -1098,15 +1100,18 @@ def run_agent_session(
         else:
             data = {"facts": []}
 
-        if fact not in data["facts"]:
-            data["facts"].append(fact)
+        if not any(item["content"] == fact for item in data["facts"]):
+            data["facts"].append({
+                "content": fact,
+                "timestamp": datetime.now().astimezone().isoformat()
+            })
 
         with memory_path.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
         return "Memory stored successfully."
 
-    def recall(query: str) -> list[str]:
+    def recall(query: str) -> list[dict]:
         import re
         import json
 
@@ -1125,19 +1130,26 @@ def run_agent_session(
 
         results = []
 
-        for fact in data["facts"]:
+        for item in data["facts"]:
+            fact = item["content"]
             fact_words = set(re.findall(r"\w+", fact.lower()))
             overlap = len(query_words & fact_words)
 
             if overlap > 0:
-                results.append((overlap, fact))
+                results.append((overlap, item["timestamp"], fact))
 
-        results.sort(key=lambda x: x[0], reverse=True)
+        results.sort(key=lambda x: (x[0], x[1]), reverse=True)
 
-        return [fact for _, fact in results[:5]]
+        return [
+            {
+                "content": fact,
+                "timestamp": timestamp
+            }
+            for _, timestamp, fact in results[:5]
+        ]
 
     def ask_user(question: str) -> str:
-        return ""
+        return config.user.ask(question)
 
     CARDINAL_SPECS = [
         {
@@ -1173,9 +1185,10 @@ def run_agent_session(
         {
             "name": "daily_digest",
             "description": (
-                "Generate a prioritized digest of emails for a specified date. "
-                "Use when the user requests a daily email summary. "
-                "The result highlights important emails and their key information."
+                "Generate a prioritized digest of emails for a specific date. "
+                "Use this tool whenever the user asks for a daily email digest. "
+                "Pass the requested date exactly in YYYY-MM-DD format. "
+                "Do not manually generate the digest when this tool is available."
             ),
             "fn": daily_digest
         },
@@ -1261,9 +1274,11 @@ def run_agent_session(
     from cs329z_hw1.tokens import count_message_tokens, count_tokens
     from cs329z_hw1.llm import OutputTruncated
     from copy import deepcopy
+    import re
 
     class ReAct:
         def __init__(self):
+            self.mode = config.mode
             self.transcript: list[dict] = []
 
             self.tool_registry = run_tool_registry(tools)
@@ -1381,6 +1396,20 @@ def run_agent_session(
 
                 self.total_tokens_used += count_message_tokens(self.messages)
 
+                if config.user is not None:
+                    pending = config.user.pending_message()
+
+                    if pending:
+                        self.transcript.append({
+                            "type": "user",
+                            "content": pending,
+                        })
+
+                        self.messages.append({
+                            "role": "user",
+                            "content": pending,
+                        })
+
                 try:
                     raw_response = lm(self.messages)
                 except OutputTruncated as e:
@@ -1423,7 +1452,14 @@ def run_agent_session(
                         "content": parsed_response.error
                     })
 
-                    feedback = f"[MALFORMED] Your previous response was malformed: {parsed_response.error}"
+                    feedback = (
+                        f"[MALFORMED] Your previous response could not be parsed: "
+                        f"{parsed_response.error}\n"
+                        "Return exactly one valid JSON object with keys `text` "
+                        "and `tool_call`. Do not output raw tool-call markup, "
+                        "Markdown fences, or additional text."
+                    )
+
                     self.messages.append({
                         "role": "user",
                         "content": feedback
@@ -1433,6 +1469,7 @@ def run_agent_session(
                         "type": "user",
                         "content": feedback
                     })
+
                     continue
 
                 call = parsed_response.tool_call
@@ -1452,6 +1489,79 @@ def run_agent_session(
                     "name": call.name,
                     "args": call.args
                 })
+
+                tool_result = self.tool_registry.validate(name, args)
+
+                if tool_result is not None and (
+                    tool_result.status == "unknown_tool" \
+                    or tool_result.status == "invalid_args"
+                ):
+                    consecutive_malformed_count += 1
+                    self.transcript.append({
+                        "type": "tool_result",
+                        "name": call.name,
+                        "status": tool_result.status,
+                        "content": tool_result.content
+                    })
+                    feedback = (
+                        "[MALFORMED] Your previous response was malformed: "
+                        f"{tool_result.status}: {tool_result.content}"
+                    )
+                    self.messages.append({
+                        "role": "user",
+                        "content": feedback
+                    })
+                    continue
+
+                matched_rule = next(
+                    (rule for rule in config.deny_rules if re.search(rule, str(call))),
+                    None
+                )
+
+                if matched_rule is not None:
+                    tool_result = ToolResult(
+                        status="denied",
+                        content=f"Command denied by deny rule: {matched_rule}"
+                    )
+
+                    self.transcript.append({
+                        "type": "tool_result",
+                        "name": call.name,
+                        "status": tool_result.status,
+                        "content": tool_result.content
+                    })
+
+                    self.messages.append({
+                        "role": "user",
+                        "content": f"[TOOL_RESULT] {tool_result.status}: {tool_result.content}"
+                    })
+
+                    continue
+
+                if self.mode == "confirm" \
+                    and config.user is not None \
+                    and not self.tool_registry.tables[name].read_only:
+                    approval = config.user.approve(call)
+
+                    if not approval.approved:
+                        tool_result = ToolResult(
+                            status="denied",
+                            content=approval.reason or "User denied the tool execution."
+                        )
+
+                        self.transcript.append({
+                            "type": "tool_result",
+                            "name": call.name,
+                            "status": tool_result.status,
+                            "content": tool_result.content
+                        })
+
+                        self.messages.append({
+                            "role": "user",
+                            "content": f"[TOOL_RESULT] {tool_result.status}: {tool_result.content}"
+                        })
+
+                        continue
 
                 tool_result = self.tool_registry.execute(name, args)
 
@@ -1483,19 +1593,6 @@ def run_agent_session(
                     "content": tool_result.content
                 })
 
-                if tool_result.status == "unknown_tool" \
-                    or tool_result.status == "invalid_args":
-
-                    consecutive_malformed_count += 1
-                    feedback = (
-                        "[MALFORMED] Your previous response was malformed: "
-                        f"{tool_result.status}: {tool_result.content}"
-                    )
-                    self.messages.append({
-                        "role": "user",
-                        "content": feedback
-                    })
-                    continue
 
                 consecutive_malformed_count = 0
 
@@ -1511,7 +1608,7 @@ def run_agent_session(
             )
 
         def set_mode(self, mode: str) -> None:
-            return None
+            self.mode = mode
 
     return ReAct()
     raise NotImplementedError
